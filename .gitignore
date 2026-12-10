@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.DS_Store
+*.log
+.agent-kit.yml.agent-kit-backup*
+AGENTS.md.agent-kit-backup*
+*.tgz
+.venv/

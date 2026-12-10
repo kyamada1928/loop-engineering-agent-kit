@@ -1,0 +1,9 @@
+{
+  "name": "reusable-doctor-healthy",
+  "private": true,
+  "scripts": {
+    "lint": "eslint .",
+    "test": "vitest run",
+    "build": "tsc"
+  }
+}

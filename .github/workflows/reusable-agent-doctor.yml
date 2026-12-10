@@ -1,0 +1,89 @@
+name: Reusable Agent Doctor
+
+# Diagnostic-only reusable workflow.
+# - Does not run Codex
+# - Does not modify caller sources
+# - Does not commit / push / open PRs / touch Issues
+# - Does not read repository Secrets
+# - Does not run Xcode build or project package installs
+
+on:
+  workflow_call:
+    inputs:
+      config-path:
+        description: Path to .agent-kit.yml relative to working-directory
+        type: string
+        required: false
+        default: .agent-kit.yml
+      agents-path:
+        description: Path to AGENTS.md relative to working-directory
+        type: string
+        required: false
+        default: AGENTS.md
+      node-version:
+        description: Node.js version used to build and run agent-kit
+        type: string
+        required: false
+        default: "22"
+      agent-kit-ref:
+        description: Git ref/SHA of kyamada1928/loop-agent-kit to build
+        type: string
+        required: false
+        default: main
+      agent-kit-repository:
+        description: GitHub repository that hosts agent-kit source
+        type: string
+        required: false
+        default: kyamada1928/loop-agent-kit
+      working-directory:
+        description: Project root inside the caller repository
+        type: string
+        required: false
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  doctor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+
+      # actions/checkout path must stay under GITHUB_WORKSPACE, so clone
+      # agent-kit into RUNNER_TEMP with git to keep trees separated.
+      - name: Checkout agent-kit source
+        env:
+          AGENT_KIT_REPOSITORY: ${{ inputs.agent-kit-repository }}
+          AGENT_KIT_REF: ${{ inputs.agent-kit-ref }}
+          AGENT_KIT_ROOT: ${{ runner.temp }}/koki-agent-kit
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --no-checkout \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${AGENT_KIT_REPOSITORY}.git" \
+            "${AGENT_KIT_ROOT}"
+          git -C "${AGENT_KIT_ROOT}" fetch --depth 1 origin "${AGENT_KIT_REF}"
+          git -C "${AGENT_KIT_ROOT}" checkout --force FETCH_HEAD
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install and build agent-kit
+        working-directory: ${{ runner.temp }}/koki-agent-kit
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+
+      - name: Run agent-kit doctor
+        env:
+          AGENT_KIT_ROOT: ${{ runner.temp }}/koki-agent-kit
+          CALLER_ROOT: ${{ github.workspace }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          CONFIG_PATH: ${{ inputs.config-path }}
+          AGENTS_PATH: ${{ inputs.agents-path }}
+        run: node "${{ runner.temp }}/koki-agent-kit/scripts/ci-agent-doctor.mjs"

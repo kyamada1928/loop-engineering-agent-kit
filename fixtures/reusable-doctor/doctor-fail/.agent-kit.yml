@@ -1,0 +1,34 @@
+schemaVersion: 1
+agentKitVersion: 0.2.1
+project:
+  type: nodejs
+  packageManager: npm
+  buildSystem: nodejs
+  dependencyManager: npm
+  supportedExecutionOS:
+    - macos
+    - windows
+    - linux
+commands:
+  install: npm ci
+  lint: npm run lint
+  test: npm test
+  build: npm run build
+permissions:
+  writablePaths:
+    - src/**
+    - tests/**
+    - docs/**
+    - scripts/**
+  protectedPaths:
+    - .github/workflows/**
+    - node_modules/**
+    - dist/**
+    - build/**
+    - coverage/**
+limits:
+  maxRepairAttempts: 3
+  maxReviewAttempts: 2
+  maxChangedFiles: 20
+  maxChangedLines: 1000
+  timeoutMinutes: 30

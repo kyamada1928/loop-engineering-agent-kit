@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "repositories": {
+    "bookshelf": "/absolute/path/to/BookShelf"
+  }
+}

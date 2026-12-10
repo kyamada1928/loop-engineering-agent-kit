@@ -1,0 +1,142 @@
+name: reusable-agent-doctor selftest
+
+# Distinguishes local unit coverage from remote Actions verification.
+# Positive path calls the reusable workflow. Negative paths run the same
+# orchestrator locally so expected failures do not fail the workflow run.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  healthy:
+    name: fixture healthy via reusable workflow
+    uses: ./.github/workflows/reusable-agent-doctor.yml
+    with:
+      agent-kit-ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      agent-kit-repository: ${{ github.repository }}
+      working-directory: fixtures/reusable-doctor/healthy
+
+  negative-fixtures:
+    name: negative fixtures expect failure
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install and build agent-kit
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+
+      - name: Expect missing-config failure
+        env:
+          AGENT_KIT_ROOT: ${{ github.workspace }}
+          CALLER_ROOT: ${{ github.workspace }}
+          WORKING_DIRECTORY: fixtures/reusable-doctor/missing-config
+        run: |
+          set -euo pipefail
+          if node ./scripts/ci-agent-doctor.mjs; then
+            echo "missing-config should fail"
+            exit 1
+          fi
+
+      - name: Expect missing-agents failure
+        env:
+          AGENT_KIT_ROOT: ${{ github.workspace }}
+          CALLER_ROOT: ${{ github.workspace }}
+          WORKING_DIRECTORY: fixtures/reusable-doctor/missing-agents
+        run: |
+          set -euo pipefail
+          if node ./scripts/ci-agent-doctor.mjs; then
+            echo "missing-agents should fail"
+            exit 1
+          fi
+
+      - name: Expect invalid-yaml failure
+        env:
+          AGENT_KIT_ROOT: ${{ github.workspace }}
+          CALLER_ROOT: ${{ github.workspace }}
+          WORKING_DIRECTORY: fixtures/reusable-doctor/invalid-yaml
+        run: |
+          set -euo pipefail
+          if node ./scripts/ci-agent-doctor.mjs; then
+            echo "invalid-yaml should fail"
+            exit 1
+          fi
+
+      - name: Expect doctor-fail failure
+        env:
+          AGENT_KIT_ROOT: ${{ github.workspace }}
+          CALLER_ROOT: ${{ github.workspace }}
+          WORKING_DIRECTORY: fixtures/reusable-doctor/doctor-fail
+        run: |
+          set -euo pipefail
+          if node ./scripts/ci-agent-doctor.mjs; then
+            echo "doctor-fail should fail"
+            exit 1
+          fi
+
+      - name: Confirm caller tree stayed clean
+        run: node ./scripts/assert-clean-worktree.mjs --repo "${{ github.workspace }}"
+
+  dirty-worktree:
+    name: dirty worktree guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Assert clean initially
+        run: node ./scripts/assert-clean-worktree.mjs --repo "${{ github.workspace }}"
+
+      - name: Dirty the tree and expect failure
+        run: |
+          set -euo pipefail
+          echo "dirty" > "${{ github.workspace }}/.agent-kit-doctor-dirty-check.txt"
+          if node ./scripts/assert-clean-worktree.mjs --repo "${{ github.workspace }}"; then
+            echo "expected dirty worktree detection to fail"
+            exit 1
+          fi
+          rm -f "${{ github.workspace }}/.agent-kit-doctor-dirty-check.txt"
+          node ./scripts/assert-clean-worktree.mjs --repo "${{ github.workspace }}"
+
+  cli-internal-error-summary:
+    name: CLI internal error summary handling
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Invalid JSON is workflow failure
+        env:
+          GITHUB_STEP_SUMMARY: ${{ runner.temp }}/summary.md
+        run: |
+          set -euo pipefail
+          printf 'not-json' > "${{ runner.temp }}/bad.json"
+          if node ./scripts/render-doctor-summary.mjs \
+            --report "${{ runner.temp }}/bad.json" \
+            --exit-code 2 \
+            --agent-kit-version 0.2.1 \
+            --project-type nodejs; then
+            echo "expected invalid JSON handling to fail"
+            exit 1
+          fi

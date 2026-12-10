@@ -1,0 +1,18 @@
+{
+  "id": "agent-kit-telegram-response",
+  "name": "Agent Kit Telegram Actions",
+  "description": "Consumes Agent Kit Telegram replies, inline action callbacks, and answer-mode messages via OpenClaw Gateway hooks. OpenClaw 2026.7+ compatible.",
+  "activation": {
+    "onCapabilities": ["hook"]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "runtimeConfigPath": {
+        "type": "string"
+      }
+    },
+    "required": ["runtimeConfigPath"]
+  }
+}

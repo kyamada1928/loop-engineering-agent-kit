@@ -1,0 +1,254 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { pathExists } from "../utils/filesystem.js";
+import type {
+  AppleProjectSignals,
+  AppleTestEvidence,
+  SwiftPackageInfo,
+} from "../types/index.js";
+import { listXcodeSchemes } from "../utils/xcodebuild.js";
+import {
+  listSharedSchemes,
+  pbxprojHasTestTargets,
+  sharedSchemeHasTestAction,
+} from "../utils/shared-schemes.js";
+import { loadSwiftPackageMetadata } from "../utils/swift-package.js";
+import { IOS_SIMULATOR_DESTINATION } from "../config/defaults.js";
+
+const SKIP_DIR_NAMES = new Set([
+  ".git",
+  "node_modules",
+  "DerivedData",
+  ".build",
+  "build",
+  "Pods",
+  ".swiftpm",
+  "Carthage",
+  "coverage",
+  "dist",
+]);
+
+async function walk(
+  rootDir: string,
+  current: string,
+  onEntry: (absolutePath: string, relativePath: string, isDirectory: boolean) => void | Promise<void>,
+): Promise<void> {
+  let entries;
+  try {
+    entries = await fs.readdir(current, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (SKIP_DIR_NAMES.has(entry.name)) {
+      continue;
+    }
+    const absolute = path.join(current, entry.name);
+    const relative = path.relative(rootDir, absolute);
+
+    if (entry.isDirectory()) {
+      await onEntry(absolute, relative, true);
+      // Do not recurse into .xcodeproj / .xcworkspace package dirs beyond top listing needs.
+      if (entry.name.endsWith(".xcodeproj") || entry.name.endsWith(".xcworkspace")) {
+        continue;
+      }
+      await walk(rootDir, absolute, onEntry);
+    } else if (entry.isFile()) {
+      await onEntry(absolute, relative, false);
+    }
+  }
+}
+
+function toPosixRelative(relativePath: string): string {
+  return relativePath.split(path.sep).join("/");
+}
+
+function isTestsDirectoryName(base: string): boolean {
+  return base === "Tests" || (base.endsWith("Tests") && base !== "Tests");
+}
+
+/**
+ * Detect Apple/Swift project signals without requiring macOS tooling for the filesystem walk.
+ * Scheme listing via xcodebuild remains macOS-only; shared schemes are filesystem-based.
+ */
+export async function detectAppleSignals(rootDir: string): Promise<AppleProjectSignals> {
+  const xcodeProjects: string[] = [];
+  const xcodeWorkspaces: string[] = [];
+  const testPlans: string[] = [];
+  const xcconfigs: string[] = [];
+  const entitlements: string[] = [];
+  const testsDirectories: string[] = [];
+  let hasPackageSwift = false;
+  let hasSwiftLint = false;
+
+  await walk(rootDir, rootDir, async (_absolute, relative, isDirectory) => {
+    const posix = toPosixRelative(relative);
+    const base = path.basename(relative);
+
+    if (isDirectory) {
+      if (base.endsWith(".xcodeproj")) {
+        xcodeProjects.push(posix);
+        return;
+      }
+      if (base.endsWith(".xcworkspace")) {
+        // Ignore the auto-generated project.xcworkspace inside an .xcodeproj.
+        const parent = path.basename(path.dirname(relative));
+        if (parent.endsWith(".xcodeproj") && base === "project.xcworkspace") {
+          return;
+        }
+        xcodeWorkspaces.push(posix);
+        return;
+      }
+      if (isTestsDirectoryName(base)) {
+        testsDirectories.push(posix);
+      }
+      return;
+    }
+
+    if (base === "Package.swift") {
+      hasPackageSwift = true;
+    }
+
+    if (base === ".swiftlint.yml" || base === ".swiftlint.yaml") {
+      hasSwiftLint = true;
+    }
+    if (base.endsWith(".xctestplan")) {
+      testPlans.push(posix);
+    }
+    if (base.endsWith(".xcconfig")) {
+      xcconfigs.push(posix);
+    }
+    if (base.endsWith(".entitlements")) {
+      entitlements.push(posix);
+    }
+  });
+
+  // Prefer root Package.swift flag via direct check for clarity.
+  if (await pathExists(path.join(rootDir, "Package.swift"))) {
+    hasPackageSwift = true;
+  }
+
+  xcodeProjects.sort();
+  xcodeWorkspaces.sort();
+
+  const selectedProject = xcodeProjects.length === 1 ? xcodeProjects[0] : undefined;
+  const selectedWorkspace = xcodeWorkspaces.length === 1 ? xcodeWorkspaces[0] : undefined;
+
+  let schemes: string[] = [];
+  let schemesResolved = false;
+  let schemeResolutionNote: string | undefined;
+  let selectedScheme: string | undefined;
+
+  const listTarget = selectedWorkspace ?? selectedProject;
+  let sharedSchemes: string[] = [];
+  let sharedScheme = false;
+
+  if (listTarget) {
+    const shared = await listSharedSchemes(rootDir, listTarget);
+    sharedSchemes = shared.sharedSchemes;
+    sharedScheme = shared.hasSharedScheme;
+
+    const listed = await listXcodeSchemes(rootDir, listTarget);
+    schemes = listed.schemes;
+    schemesResolved = listed.ok;
+    schemeResolutionNote = listed.note;
+
+    // Prefer a unique shared scheme when present; otherwise a unique listed scheme.
+    if (sharedSchemes.length === 1) {
+      selectedScheme = sharedSchemes[0];
+    } else if (listed.ok && listed.schemes.length === 1) {
+      selectedScheme = listed.schemes[0];
+    } else if (!listed.ok && sharedSchemes.length === 0 && selectedProject) {
+      // Autogenerated scheme name often matches the project basename when list fails off-macOS.
+      // Do not invent schemes without xcodebuild confirmation on non-macOS unless shared exists.
+      schemeResolutionNote =
+        listed.note ??
+        "Xcode scheme listing unavailable; shared schemes not found on disk.";
+    }
+  } else if (xcodeProjects.length > 1 || xcodeWorkspaces.length > 1) {
+    schemeResolutionNote =
+      "Multiple Xcode projects/workspaces detected; scheme listing skipped until a single target is chosen.";
+  }
+
+  let swift: SwiftPackageInfo | undefined;
+  if (hasPackageSwift) {
+    const metadata = await loadSwiftPackageMetadata(rootDir);
+    if (metadata) {
+      swift = metadata;
+    }
+  }
+
+  let hasXcodeTestTargets = false;
+  if (selectedProject) {
+    hasXcodeTestTargets = await pbxprojHasTestTargets(rootDir, selectedProject);
+  }
+
+  let hasSchemeTestAction = false;
+  if (listTarget && selectedScheme && sharedScheme) {
+    hasSchemeTestAction = await sharedSchemeHasTestAction(
+      rootDir,
+      listTarget,
+      selectedScheme,
+    );
+  }
+
+  const testEvidence: AppleTestEvidence = {
+    hasSwiftTestTargets: swift?.hasTestTargets === true,
+    hasXcodeTestTargets,
+    hasTestsDirectories: testsDirectories.length > 0,
+    hasTestPlans: testPlans.length > 0,
+    hasSchemeTestAction,
+  };
+
+  const hasTestEvidence =
+    testEvidence.hasSwiftTestTargets ||
+    testEvidence.hasXcodeTestTargets ||
+    testEvidence.hasTestsDirectories ||
+    testEvidence.hasTestPlans ||
+    testEvidence.hasSchemeTestAction;
+
+  const result: AppleProjectSignals = {
+    xcodeProjects,
+    xcodeWorkspaces,
+    hasPackageSwift,
+    testPlans,
+    hasSwiftLint,
+    xcconfigs,
+    entitlements,
+    testsDirectories,
+    schemes,
+    schemesResolved,
+    sharedSchemes,
+    sharedScheme,
+    testEvidence,
+    hasTestEvidence,
+  };
+  if (selectedProject !== undefined) {
+    result.selectedProject = selectedProject;
+  }
+  if (selectedWorkspace !== undefined) {
+    result.selectedWorkspace = selectedWorkspace;
+  }
+  if (selectedScheme !== undefined) {
+    result.selectedScheme = selectedScheme;
+  }
+  if (schemeResolutionNote !== undefined) {
+    result.schemeResolutionNote = schemeResolutionNote;
+  }
+  if (swift !== undefined) {
+    result.swift = swift;
+  }
+  if (selectedProject || selectedWorkspace) {
+    result.buildDestination = IOS_SIMULATOR_DESTINATION;
+  }
+  return result;
+}
+
+export function hasAppleProjectSignals(signals: AppleProjectSignals): boolean {
+  return (
+    signals.xcodeProjects.length > 0 ||
+    signals.xcodeWorkspaces.length > 0 ||
+    signals.hasPackageSwift
+  );
+}
